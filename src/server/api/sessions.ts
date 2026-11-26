@@ -8,6 +8,8 @@ import { emitSessionTurnEvent } from '../services/sessionTurnEvents.js'
  * Routes:
  *   GET    /api/sessions            — 列出会话
  *   GET    /api/sessions/project-history — 按逻辑项目分批浏览历史会话
+ *   GET    /api/sessions/prompt-history — 按项目/会话读取输入框历史（共享 CLI history.jsonl）
+ *   POST   /api/sessions/prompt-history — 追加桌面端输入框历史（共享 CLI history.jsonl）
  *   GET    /api/sessions/:id        — 获取会话详情
  *   GET    /api/sessions/:id/summary — 获取不含消息的会话元数据
  *   GET    /api/sessions/:id/messages — 获取会话消息
@@ -33,6 +35,7 @@ import { emitSessionTurnEvent } from '../services/sessionTurnEvents.js'
 
 import * as path from 'node:path'
 import { handleSideQuestionRoute } from './sideQuestions.js'
+import { handlePromptOptimizeRoute } from './promptOptimize.js'
 import { sessionService } from '../services/sessionService.js'
 import { loadRenderedToolImage } from '../services/toolImageMedia.js'
 import { projectSessionBackgroundActivity, readSessionBackgroundTaskOutputFromTranscript } from '../services/sessionBackgroundActivity.js'
@@ -57,6 +60,7 @@ import {
   createRepositoryBranch,
   getRepositoryContext,
   type CreateSessionRepositoryOptions,
+  type RepositoryContextResult,
 } from '../services/repositoryLaunchService.js'
 import {
   executeSessionRewind,
@@ -72,6 +76,7 @@ import {
   SessionBranchingError,
 } from '../../utils/sessionBranching.js'
 import { registerChangedFileAccessRoot, registerFilesystemAccessRoot } from '../services/filesystemAccessRoots.js'
+import { findExplicitProjectRoot, readProjectIdentity } from '../services/projectIdentity.js'
 import { findGitRoot } from '../../utils/git.js'
 import { traceCaptureService, trimTraceCallPreviews } from '../services/traceCaptureService.js'
 import { getSubagentRunByAgentId, getSubagentRunByTool } from '../services/subagentRunService.js'
@@ -88,6 +93,7 @@ import { localIndexCoordinator } from '../services/localIndex/coordinator.js'
 import { getClaudeConfigHomeDir } from '../../utils/envUtils.js'
 import { isPetAccessAuthorized } from '../localAccessAuth.js'
 import { PET_SESSION_LIMIT } from '../petAccessPolicy.js'
+import { appendPromptHistory, listPromptHistory } from '../services/promptHistoryService.js'
 
 const DEFAULT_GIT_INFO_COMMAND_TIMEOUT_MS = 3_000
 
@@ -200,6 +206,50 @@ export async function handleSessionsApi(
         ...(url.searchParams.has('beforeModifiedAt') ? { beforeModifiedAt: url.searchParams.get('beforeModifiedAt')! } : {}),
         ...(url.searchParams.has('beforeId') ? { beforeId: url.searchParams.get('beforeId')! } : {}),
       }))
+    }
+
+    if (sessionId === 'prompt-history') {
+      if (segments.length !== 3) throw ApiError.notFound('Prompt history route not found')
+      if (req.method === 'GET') {
+        const limit = url.searchParams.get('limit')
+        if (limit !== null && !/^\d+$/.test(limit)) throw ApiError.badRequest('Invalid limit parameter')
+        const sessionOnlyParam = url.searchParams.get('sessionOnly')
+        const entries = await listPromptHistory({
+          project: url.searchParams.get('project') ?? undefined,
+          projectRoot: url.searchParams.get('projectRoot') ?? undefined,
+          sessionId: url.searchParams.get('sessionId') ?? undefined,
+          ...(limit !== null ? { limit: Number(limit) } : {}),
+          sessionOnly: sessionOnlyParam === '1' || sessionOnlyParam === 'true',
+        })
+        return Response.json({ entries }, { headers: { 'Cache-Control': 'no-store' } })
+      }
+      if (req.method === 'POST') {
+        let body: unknown
+        try { body = await req.json() } catch { throw ApiError.badRequest('Invalid JSON body') }
+        if (!body || typeof body !== 'object' || Array.isArray(body)) {
+          throw ApiError.badRequest('Object body is required')
+        }
+        const { display, project, sessionId: entrySessionId } = body as Record<string, unknown>
+        if (typeof display !== 'string' || display.trim().length === 0) {
+          throw ApiError.badRequest('Non-empty display string is required')
+        }
+        if (project !== undefined && typeof project !== 'string') {
+          throw ApiError.badRequest('project must be a string when provided')
+        }
+        if (entrySessionId !== undefined && typeof entrySessionId !== 'string') {
+          throw ApiError.badRequest('sessionId must be a string when provided')
+        }
+        await appendPromptHistory({
+          display,
+          project,
+          sessionId: entrySessionId,
+        })
+        return Response.json({ ok: true })
+      }
+      return Response.json(
+        { error: 'METHOD_NOT_ALLOWED', message: `Method ${req.method} not allowed` },
+        { status: 405 },
+      )
     }
 
     // Special collection route: /api/sessions/repository-context
@@ -343,6 +393,11 @@ export async function handleSessionsApi(
       return await handleSideQuestionRoute(req, url, sessionId, segments[4])
     }
 
+    if (subResource === 'optimize-prompt') {
+      if (segments.length > 5) throw ApiError.notFound('Prompt optimization route not found')
+      return await handlePromptOptimizeRoute(req, url, sessionId, segments[4])
+    }
+
     if (subResource === 'turn-checkpoints') {
       if (req.method !== 'GET') {
         return Response.json(
@@ -427,7 +482,7 @@ export async function handleSessionsApi(
             { status: 404 },
           )
         }
-        const byAgent = await getSubagentRunByAgentId(sessionId, agentId)
+        const byAgent = await getSubagentRunByAgentId(sessionId, agentId, { signal: req.signal })
         if (!byAgent) {
           throw ApiError.notFound(`SubAgent run not found: ${agentId}`)
         }
@@ -468,6 +523,7 @@ export async function handleSessionsApi(
         sessionId,
         toolUseId,
         url.searchParams.get('taskId') ?? undefined,
+        { signal: req.signal },
       )
       if (!result) {
         throw ApiError.notFound(`SubAgent run not found: ${toolUseId}`)
@@ -789,8 +845,12 @@ async function handleSessionWorkspaceRoute(
   switch (workspaceResource) {
     case 'watch':
       return handleWorkspaceWatchRoute(req, sessionId, url, workspaceService)
-    case 'status':
-      return Response.json(await workspaceService.getStatus(sessionId))
+    case 'meta':
+      return Response.json(await workspaceService.getStatus(sessionId, { includeChangedFiles: false }))
+    case 'status': {
+      const includeChangedFiles = url.searchParams.get('includeChangedFiles') !== '0'
+      return Response.json(await workspaceService.getStatus(sessionId, { includeChangedFiles }))
+    }
     case 'tree':
       return await runWorkspaceRequest(() => workspaceService.readTree(
         sessionId,
@@ -1057,8 +1117,15 @@ async function getSessionRepositoryContext(url: URL): Promise<Response> {
     throw ApiError.badRequest('workDir query parameter is required')
   }
 
-  const context = await getRepositoryContext(workDir)
-  return Response.json(context)
+  return Response.json(withProjectIdentity(await getRepositoryContext(workDir)))
+}
+
+function withProjectIdentity(context: RepositoryContextResult): RepositoryContextResult & { projectRoot: string } {
+  const explicitRoot = findExplicitProjectRoot(context.workDir, readProjectIdentity(getClaudeConfigHomeDir()).roots)
+  const projectRoot = explicitRoot && (!context.repoRoot || findExplicitProjectRoot(explicitRoot, [context.repoRoot]))
+    ? explicitRoot
+    : context.repoRoot || context.workDir
+  return { ...context, projectRoot }
 }
 
 async function createSessionRepositoryBranch(req: Request): Promise<Response> {
@@ -1086,7 +1153,7 @@ async function createSessionRepositoryBranch(req: Request): Promise<Response> {
     name: body.name,
     from: body.from ?? null,
   })
-  return Response.json(result, { status: 201 })
+  return Response.json({ ...result, context: withProjectIdentity(result.context) }, { status: 201 })
 }
 
 async function requireSessionWorkspace(sessionId: string): Promise<string> {
@@ -1316,6 +1383,7 @@ function mergeSessionSlashCommands(
       ...(argumentHint ? { argumentHint } : {}),
       kind: fallbackCommand?.kind ?? 'command',
       ...(fallbackCommand?.source ? { source: fallbackCommand.source } : {}),
+      ...(fallbackCommand?.leanCompatible === false ? { leanCompatible: false } : {}),
     })
   }
 
@@ -1692,10 +1760,52 @@ type GitInfoPayload = {
  * multiplied into dozens of concurrent spawns and stalled the event loop.
  * Concurrent callers share one computation, and a short TTL absorbs bursts;
  * each caller still gets its own Response because a body can only be read once.
+ *
+ * The TTL only covers the expensive half of the answer (`remote get-url` and
+ * `status --porcelain`). The branch is re-read on every hit, because the
+ * checked-out branch changes outside the app and a cached value would show a
+ * branch the user already left — `git branch --show-current` is one cheap
+ * spawn, and the shared computation still collapses concurrent bursts.
  */
 const GIT_INFO_CACHE_TTL_MS = 2_000
-const gitInfoInFlight = new Map<string, Promise<GitInfoPayload>>()
-const gitInfoCache = new Map<string, { payload: GitInfoPayload, expiresAt: number }>()
+type GitInfoComputation = {
+  payload: GitInfoPayload
+  branchContext: GitInfoBranchContext | null
+}
+const gitInfoInFlight = new Map<string, Promise<GitInfoComputation>>()
+const gitInfoCache = new Map<string, {
+  payload: GitInfoPayload
+  expiresAt: number
+  branchContext: GitInfoBranchContext | null
+}>()
+
+type GitInfoBranchContext = {
+  sessionBranch: string | null
+  materializedWorktree: boolean
+  plannedUnmaterializedWorktree: boolean
+  worktree: GitInfoPayload['worktree']
+}
+
+/**
+ * `branch --show-current` reports the live branch on normal and unborn checkouts,
+ * empty stdout (`''`) on detached HEAD, and `null` when git fails or times out.
+ */
+function resolveGitBranch(rawGitBranch: string | null, context: GitInfoBranchContext): string | null {
+  const isDetachedHead = rawGitBranch === ''
+  const gitBranch = rawGitBranch || null
+  const { sessionBranch, materializedWorktree, plannedUnmaterializedWorktree, worktree } = context
+
+  if (plannedUnmaterializedWorktree) {
+    return sessionBranch || gitBranch
+  }
+  if (materializedWorktree) {
+    if (isDetachedHead) return null
+    if (rawGitBranch === null) return sessionBranch || worktree?.branch || null
+    if (worktree?.branch && gitBranch === worktree.branch) return sessionBranch || worktree.branch
+    return gitBranch
+  }
+  return gitBranch
+}
 
 async function getGitInfo(sessionId: string): Promise<Response> {
   const workDir = conversationService.getSessionWorkDir(sessionId) || await sessionService.getSessionWorkDir(sessionId)
@@ -1707,7 +1817,14 @@ async function getGitInfo(sessionId: string): Promise<Response> {
   const cacheKey = `${sessionId}\0${workDir}`
   const cached = gitInfoCache.get(cacheKey)
   if (cached && cached.expiresAt > Date.now()) {
-    return Response.json(cached.payload)
+    if (!cached.branchContext) {
+      return Response.json(cached.payload)
+    }
+    const rawGitBranch = await runGitInfoCommand(workDir, ['branch', '--show-current'])
+    return Response.json({
+      ...cached.payload,
+      branch: resolveGitBranch(rawGitBranch, cached.branchContext),
+    })
   }
 
   let pending = gitInfoInFlight.get(cacheKey)
@@ -1719,25 +1836,40 @@ async function getGitInfo(sessionId: string): Promise<Response> {
     gitInfoInFlight.set(cacheKey, pending)
   }
 
-  const payload = await pending
-  gitInfoCache.set(cacheKey, { payload, expiresAt: Date.now() + GIT_INFO_CACHE_TTL_MS })
-  return Response.json(payload)
+  const computed = await pending
+  gitInfoCache.set(cacheKey, {
+    payload: computed.payload,
+    branchContext: computed.branchContext,
+    expiresAt: Date.now() + GIT_INFO_CACHE_TTL_MS,
+  })
+  return Response.json(computed.payload)
 }
 
-async function computeGitInfo(sessionId: string, workDir: string): Promise<GitInfoPayload> {
+async function computeGitInfo(
+  sessionId: string,
+  workDir: string,
+): Promise<{ payload: GitInfoPayload, branchContext: GitInfoBranchContext | null }> {
   registerFilesystemAccessRoot(workDir)
   const launchInfo = await sessionService.getSessionLaunchInfo(sessionId).catch(() => null)
   const repository = launchInfo?.repository
   const worktreeSession = launchInfo?.worktreeSession
-  // The visible business branch comes from Desktop's launch choice when present.
-  // CLI originalBranch is the source checkout before creating the worktree, which
-  // can differ from the selected base ref.
-  const sessionBranch = repository?.branch || worktreeSession?.originalBranch || null
+  const preferRepositoryBranch =
+    Boolean(repository?.worktree) &&
+    (!worktreeSession || sameResolvedPath(worktreeSession.worktreePath, repository.worktreePath))
+  // The visible business branch comes from Desktop's isolated worktree launch choice
+  // when it still matches the active worktree. Regular checkouts and subsequent CLI
+  // EnterWorktree transitions prefer CLI originalBranch over stale launch metadata.
+  const sessionBranch = preferRepositoryBranch
+    ? (repository?.branch || worktreeSession?.originalBranch || null)
+    : (worktreeSession?.originalBranch || null)
   const plannedWorktreePath = worktreeSession?.worktreePath || repository?.worktreePath || null
   const activeWorktreePath = worktreeSession?.worktreePath || (
     sameResolvedPath(workDir, plannedWorktreePath) ? workDir : null
   )
-  const worktree = repository?.worktree || worktreeSession
+  const hasActiveOrPlannedWorktree = Boolean(worktreeSession) || (
+    Boolean(repository?.worktree) && worktreeSession !== null
+  )
+  const worktree = hasActiveOrPlannedWorktree
     ? {
         enabled: true,
         path: activeWorktreePath,
@@ -1755,26 +1887,37 @@ async function computeGitInfo(sessionId: string, workDir: string): Promise<GitIn
   if (!gitRoot) {
     const dirName = repoNameFromWorkDir(workDir)
     return {
-      branch: sessionBranch,
-      repoName: dirName,
-      workDir,
-      changedFiles: 0,
-      worktree,
+      payload: {
+        branch: worktree ? sessionBranch : null,
+        repoName: dirName,
+        workDir,
+        changedFiles: 0,
+        worktree,
+      },
+      // No git checkout to read a live branch from.
+      branchContext: null,
     }
   }
 
   try {
-    // Get branch name
-    const gitBranch = await runGitInfoCommand(workDir, ['rev-parse', '--abbrev-ref', 'HEAD'])
+    const rawGitBranch = await runGitInfoCommand(workDir, ['branch', '--show-current'])
     const materializedWorktree = !!worktree && (
       sameResolvedPath(workDir, worktree.path) ||
       sameResolvedPath(workDir, worktree.plannedPath)
     )
-    const branch = sessionBranch || (
-      materializedWorktree
-        ? (worktree.branch || gitBranch)
-        : gitBranch
-    )
+    const plannedUnmaterializedWorktree = !!worktree &&
+      !materializedWorktree &&
+      (launchInfo?.transcriptMessageCount ?? 0) === 0 &&
+      !!repository?.worktree &&
+      worktreeSession !== null
+
+    const branchContext: GitInfoBranchContext = {
+      sessionBranch,
+      materializedWorktree,
+      plannedUnmaterializedWorktree,
+      worktree,
+    }
+    const branch = resolveGitBranch(rawGitBranch, branchContext)
 
     // Get repo name from remote or directory
     const remote = await runGitInfoCommand(workDir, ['remote', 'get-url', 'origin'])
@@ -1785,20 +1928,26 @@ async function computeGitInfo(sessionId: string, workDir: string): Promise<GitIn
     const changedFiles = statusText?.split('\n').filter(Boolean).length ?? 0
 
     return {
-      branch,
-      repoName,
-      workDir,
-      changedFiles,
-      worktree,
+      payload: {
+        branch,
+        repoName,
+        workDir,
+        changedFiles,
+        worktree,
+      },
+      branchContext,
     }
   } catch {
     // Not a git repo or git not available
     return {
-      branch: sessionBranch,
-      repoName: null,
-      workDir,
-      changedFiles: 0,
-      worktree,
+      payload: {
+        branch: worktree ? sessionBranch : null,
+        repoName: null,
+        workDir,
+        changedFiles: 0,
+        worktree,
+      },
+      branchContext: null,
     }
   }
 }
@@ -1953,6 +2102,7 @@ type RecentProjectEntry = {
 
 // In-memory cache for recent projects (TTL: 30s)
 let recentProjectsCache: {
+  identityRevision: string
   scope: string
   /** How many sessions were scanned to build `projects` — see getRecentProjects. */
   scanLimit: number
@@ -1981,12 +2131,14 @@ async function getRecentProjects(url: URL): Promise<Response> {
     ? Math.min(Math.max(scanParam, 100), 5000)
     : Math.min(Math.max(limit * 16, 100), 500)
   const scope = path.resolve(getClaudeConfigHomeDir())
+  const identityRevision = readProjectIdentity(scope).revision
 
   // Return cached response if fresh. The cache is only valid for requests whose
   // scan depth it already covers — a shallow (small-limit) scan must not serve
   // a deeper one, or older projects would be silently truncated away.
   if (
     recentProjectsCache?.scope === scope &&
+    recentProjectsCache.identityRevision === identityRevision &&
     recentProjectsCache.scanLimit >= sessionScanLimit &&
     Date.now() - recentProjectsCache.timestamp < RECENT_PROJECTS_CACHE_TTL
   ) {
@@ -2096,6 +2248,6 @@ async function getRecentProjects(url: URL): Promise<Response> {
   // Sort by most recent
   projects.sort((a, b) => b.modifiedAt.localeCompare(a.modifiedAt))
 
-  recentProjectsCache = { scope, scanLimit: sessionScanLimit, projects, timestamp: Date.now() }
+  recentProjectsCache = { scope, identityRevision, scanLimit: sessionScanLimit, projects, timestamp: Date.now() }
   return Response.json({ projects: projects.slice(0, limit) })
 }

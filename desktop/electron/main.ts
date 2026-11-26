@@ -24,6 +24,7 @@ import {
   requestNotificationPermission,
   sendDesktopNotification,
 } from './services/notifications'
+import { createNotificationBadge } from './services/notificationBadge'
 import { installApplicationMenu, installRendererContextMenu } from './services/menu'
 import { saveWorkspaceBrowserPdf } from './services/workspaceBrowserPdf'
 import { workspaceBrowserMenuPosition } from './services/workspaceBrowserMenu'
@@ -105,12 +106,14 @@ import {
 } from './services/pets'
 import {
   installFullScreenKey,
+  installMacosWindowButtonsSync,
   installWindowLifecycle,
   readWindowState,
   refreshWindowsDragHitTest,
   restoreWindowMaximized,
   saveWindowState,
   showMainWindow,
+  syncMacosWindowButtons,
   windowChromeOptionsForPlatform,
   windowOptionsFromState,
   MIN_WINDOW_HEIGHT,
@@ -118,6 +121,7 @@ import {
 } from './services/windows'
 
 let mainWindow: BrowserWindow | null = null
+let setNotificationBadge: ReturnType<typeof createNotificationBadge> | undefined
 let serverRuntime: ElectronServerRuntime | null = null
 let dataMigration: DataMigration | null = null
 const hostOperations = new Set<Promise<unknown>>()
@@ -612,6 +616,8 @@ async function handleCommandInvoke(payload: unknown): Promise<unknown> {
       return requestNotificationPermission(Notification)
     case 'macos_notification_permission_state':
       return notificationPermissionState(Notification)
+    case 'set_notification_badge':
+      return setNotificationBadge?.(args?.count, args?.description) ?? false
     case 'macos_send_notification':
       return sendDesktopNotification({
         NotificationClass: Notification,
@@ -987,10 +993,14 @@ function registerIpcHandlers() {
   registerHandler(ELECTRON_IPC_CHANNELS.adaptersRestartSidecar, (_event, payload) => getServerRuntime().restartAdaptersSidecars((payload as { target?: 'wechat' } | undefined)?.target))
   registerHandler(ELECTRON_IPC_CHANNELS.zoomSet, (event, payload) => {
     const window = currentWindow(event)
-    window.webContents.setZoomFactor(normalizeZoomFactor(payload))
-    // Electron pushes the embedder's zoom into every browser guest; app zoom
-    // must not change the pages' own zoom.
-    if (window === mainWindow) workspaceBrowserService?.restorePageZoom()
+    const factor = normalizeZoomFactor(payload)
+    window.webContents.setZoomFactor(factor)
+    if (window === mainWindow) {
+      syncMacosWindowButtons(window, process.platform, factor)
+      // Electron pushes the embedder's zoom into every browser guest; app zoom
+      // must not change the pages' own zoom.
+      workspaceBrowserService?.restorePageZoom()
+    }
   })
   registerHandler(ELECTRON_IPC_CHANNELS.appearanceSetApplied, (_event, payload) => {
     if (!isAppliedAppearance(payload)) return
@@ -1076,8 +1086,15 @@ async function createMainWindow() {
     shouldQuit: () => isQuitting,
   })
   installFullScreenKey(mainWindow, process.platform)
+  installMacosWindowButtonsSync(mainWindow, process.platform)
 
   const window = mainWindow
+  setNotificationBadge = createNotificationBadge({
+    platform: process.platform, app, window,
+    loadWindowsIcons: () => nativeImage.createFromBuffer(
+      readFileSync(path.join(appRoot(), 'src-tauri', 'icons', 'windows', 'taskbar-badges.png')),
+    ),
+  })
   const diagnosticsFile = electronHostDiagnosticsFile(process.env)
   const recordRendererDiagnostic = (detail: string) => {
     const sanitized = sanitizeHostDiagnostic(detail)

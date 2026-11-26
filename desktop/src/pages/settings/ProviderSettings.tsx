@@ -10,6 +10,7 @@ import {
   ChevronUp,
   CircleAlert,
   CircleCheck,
+  Cloud,
   CloudDownload,
   Download,
   Eye,
@@ -20,6 +21,7 @@ import {
   Key,
   KeyRound,
   KeySquare,
+  Layers,
   Link,
   MapPin,
   MessagesSquare,
@@ -28,6 +30,7 @@ import {
   Route,
   Search,
   SearchX,
+  Server,
   Shrink,
   Star,
   Wrench,
@@ -52,6 +55,7 @@ import { SettingsPageHeader, SettingsPill } from '@/components/settings/Settings
 import { Dropdown } from '@/components/ui/Dropdown'
 import { SegmentedControl } from '@/components/ui/SegmentedControl'
 import { Tooltip } from '@/components/ui/Tooltip'
+import { ModelBrandIcon, resolveModelBrand } from '@/components/composite/ModelBrandIcon'
 import type { SavedProvider, UpdateProviderInput, ProviderTestResult, ModelMapping, Model1mSupport, ApiFormat, ModelApiFormat, ProviderAuthStrategy, ProviderModelInfo, ProviderModelsErrorCode, ProviderProxyMode } from '../../types/provider'
 import { groupProviderModels, providerModelsErrorKey } from '../../lib/providerModels'
 import { resolveModelApiFormat } from '../../../../src/shared/modelApiFormats'
@@ -222,7 +226,12 @@ function providerSubtitle(provider: SavedProvider): string {
 function providerFormatBadge(provider: SavedProvider, preset: ProviderPreset | undefined, t: Translate): string | null {
   if (preset?.modelApiFormats?.length) return t('settings.providers.multiProtocolBadge')
   if (!provider.apiFormat || provider.apiFormat === 'anthropic') return null
-  return provider.apiFormat === 'openai_chat' ? 'OpenAI Chat' : 'OpenAI Responses'
+  if (provider.apiFormat === 'openai_chat') return 'OpenAI Chat'
+  if (provider.apiFormat === 'openai_responses') return 'OpenAI Responses'
+  if (provider.apiFormat === 'google_vertex') return 'Vertex AI'
+  if (provider.apiFormat === 'bedrock_converse') return 'Bedrock'
+  if (provider.apiFormat === 'azure_openai') return 'Azure OpenAI'
+  return 'Gemini'
 }
 
 /** What a saved provider is searched by. The API key never is. */
@@ -469,6 +478,13 @@ export function ProviderSettings({ browserMode = false }: { browserMode?: boolea
           dragLabel={t('settings.providers.dragToReorder')}
           dragDisabled={searching}
           onActivate={!isActive ? activate : undefined}
+          icon={(
+            <ModelBrandIcon
+              providerId={item.id}
+              size={15}
+              className={isActive ? 'text-[var(--color-brand)]' : 'text-[var(--color-text-secondary)]'}
+            />
+          )}
           title={<HighlightedText text={t(official.title)} terms={terms} />}
           subtitle={<HighlightedText text={t(official.subtitle)} terms={terms} />}
           badges={isActive ? (
@@ -507,6 +523,15 @@ export function ProviderSettings({ browserMode = false }: { browserMode?: boolea
         dragLabel={t('settings.providers.dragToReorder')}
         dragDisabled={searching}
         onActivate={!isActive ? () => handleActivate(provider.id) : undefined}
+        icon={(
+          <ModelBrandIcon
+            presetId={provider.presetId}
+            providerName={provider.name}
+            modelId={resolveModelBrand({ presetId: provider.presetId, providerName: provider.name }) ? undefined : provider.models.main}
+            size={15}
+            className={isActive ? 'text-[var(--color-brand)]' : 'text-[var(--color-text-secondary)]'}
+          />
+        )}
         title={<HighlightedText text={provider.name} terms={terms} />}
         subtitle={<span className="font-mono text-[11px]"><HighlightedText text={providerSubtitle(provider)} terms={terms} /></span>}
         matchNote={match?.hiddenField ? (
@@ -753,6 +778,7 @@ type SortableProviderCardProps = {
   dragLabel: string
   /** While searching the list is a filtered view, so it is not reorderable. */
   dragDisabled?: boolean
+  icon?: ReactNode
   title: ReactNode
   subtitle: ReactNode
   badges?: ReactNode
@@ -784,6 +810,7 @@ function SortableProviderCard({
   isActive,
   dragLabel,
   dragDisabled = false,
+  icon,
   title,
   subtitle,
   badges,
@@ -816,13 +843,13 @@ function SortableProviderCard({
       style={style}
       data-testid={providerItemTestId(item)}
       className={cx(
-        'group relative flex flex-wrap items-start gap-x-2.5 gap-y-2 rounded-[var(--radius-lg)] border bg-[var(--color-surface-container-lowest)] p-[14px] pl-1.5',
+        'group relative flex flex-wrap items-start gap-x-2.5 gap-y-2 rounded-[var(--radius-lg)] border bg-[var(--color-surface-container)] p-[14px] pl-1.5',
         'transition-[border-color,box-shadow] duration-150 ease-out',
-        // The default provider: a terracotta-mixed hairline plus a soft brand
+        // The default provider: a cobalt/accent-mixed hairline plus a soft brand
         // halo. Not the focus color, which would collide with the real focus ring.
         isActive
           ? 'border-[var(--color-primary-fixed-dim)] shadow-[0_0_0_3px_var(--color-brand-soft)]'
-          : 'border-[var(--color-border)] hover:border-[var(--color-outline)]',
+          : 'border-[var(--color-border)] shadow-[var(--bevel-surface-rest)] hover:border-[var(--color-outline)]',
         isDragging && 'opacity-90 shadow-[var(--shadow-dropdown)]',
       )}
     >
@@ -865,6 +892,7 @@ function SortableProviderCard({
         />
         <span className="min-w-0 flex-1">
           <span className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
+            {icon}
             <span className="min-w-0 truncate text-sm font-semibold leading-5 text-[var(--color-text-primary)]">{title}</span>
             {badges}
           </span>
@@ -1640,7 +1668,7 @@ function ProviderFormModal({ open, onClose, mode, provider, presets, initialPres
     setModelsErrorCode(null)
     setModelsErrorMessage(null)
     setIsFetchingModels(false)
-  }, [baseUrl, apiKey])
+  }, [baseUrl, apiKey, apiFormat])
 
   const handlePresetChange = (preset: ProviderPreset) => {
     if (preset.id === MAGPIE_PRESET_ID && onPickMagpie) {
@@ -1679,7 +1707,9 @@ function ProviderFormModal({ open, onClose, mode, provider, presets, initialPres
     setTestResult(null)
   }
 
-  const requiresApiKey = selectedPreset.needsApiKey !== false
+  const allowsAmbientCloudCredential =
+    apiFormat === 'google_vertex' || apiFormat === 'bedrock_converse'
+  const requiresApiKey = selectedPreset.needsApiKey !== false && !allowsAmbientCloudCredential
   const autoCompactWindowErrorKey = getAutoCompactWindowErrorKey(autoCompactWindow)
   const modelContextWindowErrorSlots = MODEL_SLOTS.filter((slot) => getModelContextWindowErrorKey(modelContextInputs[slot]))
   const compatibilityInvalid = invalidCompatibilityNumber(compatibility.maxOutputTokens)
@@ -1729,6 +1759,26 @@ function ProviderFormModal({ open, onClose, mode, provider, presets, initialPres
       value: 'openai_responses' as const,
       label: t('settings.providers.apiFormatOpenaiResponses'),
       icon: <Route size={16} strokeWidth={1.75} aria-hidden="true" />,
+    },
+    {
+      value: 'gemini' as const,
+      label: t('settings.providers.apiFormatGemini'),
+      icon: <Layers size={16} strokeWidth={1.75} aria-hidden="true" />,
+    },
+    {
+      value: 'google_vertex' as const,
+      label: t('settings.providers.apiFormatGoogleVertex'),
+      icon: <Cloud size={16} strokeWidth={1.75} aria-hidden="true" />,
+    },
+    {
+      value: 'bedrock_converse' as const,
+      label: t('settings.providers.apiFormatBedrockConverse'),
+      icon: <Server size={16} strokeWidth={1.75} aria-hidden="true" />,
+    },
+    {
+      value: 'azure_openai' as const,
+      label: t('settings.providers.apiFormatAzureOpenai'),
+      icon: <Globe size={16} strokeWidth={1.75} aria-hidden="true" />,
     },
   ]
   const selectedApiFormatLabel = apiFormatItems.find((item) => item.value === apiFormat)?.label ?? t('settings.providers.apiFormatAnthropic')
@@ -1915,7 +1965,7 @@ function ProviderFormModal({ open, onClose, mode, provider, presets, initialPres
   }
   const hasModelsBaseUrl = Boolean(baseUrl.trim())
   const hasModelsApiKey = Boolean(apiKey.trim())
-  const canFetchModels = hasModelsBaseUrl && hasModelsApiKey
+  const canFetchModels = hasModelsBaseUrl && (hasModelsApiKey || allowsAmbientCloudCredential)
   const handleFetchModels = async () => {
     if (!canFetchModels || isFetchingModels) return
     const requestId = modelsRequestRef.current + 1
@@ -1932,7 +1982,12 @@ function ProviderFormModal({ open, onClose, mode, provider, presets, initialPres
         : proxyMode === 'manual' && isValidHttpProxyUrl(proxyUrl.trim())
           ? { mode: proxyMode, url: proxyUrl.trim() }
           : undefined
-      const result = await fetchModels({ baseUrl: baseUrl.trim(), apiKey: apiKey.trim(), ...(probeProxy && { proxy: probeProxy }) })
+      const result = await fetchModels({
+        baseUrl: baseUrl.trim(),
+        apiKey: apiKey.trim(),
+        ...((apiFormat === 'gemini' || apiFormat === 'google_vertex' || apiFormat === 'bedrock_converse' || apiFormat === 'azure_openai') && { apiFormat }),
+        ...(probeProxy && { proxy: probeProxy }),
+      })
       // The form moved on while we were probing — this answer describes a base
       // URL or key the user no longer has typed in.
       if (modelsRequestRef.current !== requestId) return
@@ -1984,6 +2039,9 @@ function ProviderFormModal({ open, onClose, mode, provider, presets, initialPres
       openai_chat: '/chat/completions',
       openai_responses: '/responses',
       gemini: ':generateContent',
+      google_vertex: 'Vertex AI',
+      bedrock_converse: '/converse',
+      azure_openai: 'Azure OpenAI',
     }
     return groupProviderModels(
       models.map((model) => ({
@@ -2146,7 +2204,7 @@ function ProviderFormModal({ open, onClose, mode, provider, presets, initialPres
         if (requiresApiKey && !apiKey.trim()) return
         result = await testConfig({
           baseUrl: baseUrl.trim(),
-          apiKey: apiKey.trim() || selectedPreset.defaultEnv?.ANTHROPIC_AUTH_TOKEN || 'local',
+          apiKey: apiKey.trim() || (allowsAmbientCloudCredential ? '' : selectedPreset.defaultEnv?.ANTHROPIC_AUTH_TOKEN || 'local'),
           modelId: models.main.trim(),
           authStrategy,
           apiFormat,
@@ -2270,6 +2328,12 @@ function ProviderFormModal({ open, onClose, mode, provider, presets, initialPres
               className="absolute right-1.5 top-1/2 -translate-y-1/2"
             />
           </div>
+          {apiFormat === 'google_vertex' && (
+            <p className={FORM_HINT}>{t('settings.providers.apiKeyHintGoogleVertex')}</p>
+          )}
+          {apiFormat === 'bedrock_converse' && (
+            <p className={FORM_HINT}>{t('settings.providers.apiKeyHintBedrockConverse')}</p>
+          )}
         </div>
 
         {(apiKeyUrl || promoText) && (
@@ -2317,7 +2381,7 @@ function ProviderFormModal({ open, onClose, mode, provider, presets, initialPres
               {t('settings.providers.fetchModels')}
             </Button>}
           </div>
-          {browserMode ? null : !hasModelsApiKey ? (
+          {browserMode ? null : (!hasModelsApiKey && !allowsAmbientCloudCredential) ? (
             <p className={cx(FORM_HINT, 'mb-2')}>{t('settings.providers.fetchModelsApiKeyHint')}</p>
           ) : !hasModelsBaseUrl ? (
             <p className={cx(FORM_HINT, 'mb-2')}>{t('settings.providers.fetchModelsHint')}</p>

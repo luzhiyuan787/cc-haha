@@ -5,6 +5,7 @@ import { randomUUID } from 'crypto'
 import last from 'lodash-es/last.js'
 import {
   addToTotalGenerationDuration,
+  getMainLoopModelOverride,
   getSessionId,
   getMainThreadAgentType,
   isSessionPersistenceDisabled,
@@ -369,6 +370,7 @@ export class QueryEngine {
     }
 
     const initialAppState = getAppState()
+    const initialModelOverride = getMainLoopModelOverride()
     const initialMainLoopModel = userSpecifiedModel
       ? parseUserSpecifiedModel(userSpecifiedModel)
       : getMainLoopModel()
@@ -659,6 +661,12 @@ export class QueryEngine {
         tools,
         verbose,
         mainLoopModel,
+        refreshMainLoopModel: modelFromUserInput
+          ? undefined
+          : () =>
+              getMainLoopModelOverride() !== initialModelOverride
+                ? getMainLoopModel()
+                : mainLoopModel,
         thinkingConfig: initialThinkingConfig,
         mcpClients,
         mcpResources: {},
@@ -816,7 +824,7 @@ export class QueryEngine {
         permission_denials: this.permissionDenials,
         fast_mode_state: getFastModeState(
           mainLoopModel,
-          initialAppState.fastMode,
+          getAppState().fastMode,
         ),
         uuid: randomUUID(),
       }
@@ -1086,7 +1094,7 @@ export class QueryEngine {
               permission_denials: this.permissionDenials,
               fast_mode_state: getFastModeState(
                 mainLoopModel,
-                initialAppState.fastMode,
+                getAppState().fastMode,
               ),
               uuid: randomUUID(),
               errors: [
@@ -1237,7 +1245,7 @@ export class QueryEngine {
           permission_denials: this.permissionDenials,
           fast_mode_state: getFastModeState(
             mainLoopModel,
-            initialAppState.fastMode,
+            getAppState().fastMode,
           ),
           uuid: randomUUID(),
           errors: [`Reached maximum budget ($${maxBudgetUsd})`],
@@ -1281,7 +1289,7 @@ export class QueryEngine {
             permission_denials: this.permissionDenials,
             fast_mode_state: getFastModeState(
               mainLoopModel,
-              initialAppState.fastMode,
+              getAppState().fastMode,
             ),
             uuid: randomUUID(),
             errors: [
@@ -1344,7 +1352,7 @@ export class QueryEngine {
         permission_denials: this.permissionDenials,
         fast_mode_state: getFastModeState(
           mainLoopModel,
-          initialAppState.fastMode,
+          getAppState().fastMode,
         ),
         uuid: randomUUID(),
         // Diagnostic prefix: these are what isResultSuccessful() checks — if
@@ -1400,7 +1408,7 @@ export class QueryEngine {
       structured_output: structuredOutputFromTool,
       fast_mode_state: getFastModeState(
         mainLoopModel,
-        initialAppState.fastMode,
+        getAppState().fastMode,
       ),
       uuid: randomUUID(),
     }
